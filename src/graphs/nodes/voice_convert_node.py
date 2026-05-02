@@ -1,12 +1,11 @@
 """
 声音转换节点
 
-使用TTS将歌词转换为目标歌手的声音风格
+使用TTS将歌词转换为人声音频
 """
 
 import json
 import os
-import requests
 from jinja2 import Template
 from langchain_core.runnables import RunnableConfig
 from langgraph.runtime import Runtime
@@ -25,7 +24,7 @@ def voice_convert_node(
 ) -> VoiceConvertOutput:
     """
     title: 声音转换
-    desc: 使用TTS将歌词转换为目标歌手的声音风格
+    desc: 使用TTS将歌词转换为人声音频（后续会与伴奏混合）
     integrations: 大语言模型, 语音合成(TTS)
     """
     ctx = runtime.context
@@ -101,7 +100,7 @@ def voice_convert_node(
     tts_ctx = new_context(method="tts.synthesize")
     tts_client = TTSClient(ctx=tts_ctx)
     
-    audio_url, audio_size = tts_client.synthesize(
+    vocal_url, audio_size = tts_client.synthesize(
         uid=f"song_{state.song_name}",
         text=lyrics,
         speaker=selected_voice,
@@ -109,18 +108,8 @@ def voice_convert_node(
         sample_rate=24000
     )
     
-    # 构建音频信息
-    audio_info = {
-        "url": audio_url,
-        "size": audio_size,
-        "format": "mp3",
-        "voice": selected_voice,
-        "song_name": state.song_name,
-        "target_singer": state.target_singer
-    }
-    
     return VoiceConvertOutput(
-        audio_url=audio_url,
+        vocal_url=vocal_url,
         selected_voice=selected_voice,
-        audio_info=audio_info
+        has_accompaniment=state.accompaniment_url is not None
     )
