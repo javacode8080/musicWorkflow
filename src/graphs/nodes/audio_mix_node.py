@@ -1,22 +1,29 @@
 """
 音频混音节点
 
-将人声和伴奏混合，生成最终的转换音频
+将人声和伴奏混合，生成最终音频
 """
 
 import os
-import logging
+import json
+import tempfile
 import requests
 from langchain_core.runnables import RunnableConfig
 from langgraph.runtime import Runtime
 from coze_coding_utils.runtime_ctx.context import Context
-
-from graphs.state import AudioMixInput, AudioMixOutput
 from utils.file.file import File
 from tools.storage_tool import StorageTool
 
-# 配置日志
-logger = logging.getLogger(__name__)
+from graphs.state import AudioMixInput, AudioMixOutput
+
+
+def download_file(url: str, output_path: str) -> str:
+    """下载文件到本地"""
+    response = requests.get(url, timeout=60)
+    response.raise_for_status()
+    with open(output_path, 'wb') as f:
+        f.write(response.content)
+    return output_path
 
 
 def audio_mix_node(
@@ -25,127 +32,103 @@ def audio_mix_node(
     runtime: Runtime[Context]
 ) -> AudioMixOutput:
     """
-    title: 音频混音
-    desc: 将人声和伴奏混合，生成最终音频文件
+    title: 音频混音输出
+    desc: 将转换后的人声与伴奏混合，生成最终音频并上传到存储
     integrations: 对象存储
     """
     ctx = runtime.context
     
-    storage_tool = StorageTool()
+    output_file = None
+    has_accompaniment = False
     
-    # 生成输出文件名
-    safe_song_name = "".join(c if c.isalnum() or c in (' ', '-', '_') else '_' for c in state.song_name)
-    output_filename = f"{safe_song_name}_{state.target_singer}_cover.mp3"
-    output_path = os.path.join("/tmp", output_filename)
+    # 确定输出文件名
+    output_filename = f"{state.song_name}_{state.target_singer}_cover.mp3"
     
-    try:
-        if state.has_accompaniment and state.accompaniment_url:
-            # 有伴奏的情况：需要进行音频混合
-            # 注意：这里的音频混合需要使用音频处理库
-            # 由于当前环境可能没有专业音频处理库，这里做一个简化处理
-            # 下载人声和伴奏
-            vocal_path = os.path.join("/tmp", f"vocal_{state.song_name}.mp3")
-            accompaniment_path = os.path.join("/tmp", f"accompaniment_{state.song_name}.mp3")
+    # 如果有人声，进行混音或直接使用
+    if state.vocal_url:
+        try:
+            # 下载人声文件
+            temp_dir = tempfile.gettempdir()
+            vocal_file = download_file(state.vocal_url, os.path.join(temp_dir, "vocal.mp3"))
             
-            # 下载人声
-            vocal_resp = requests.get(state.vocal_url, timeout=60)
-            vocal_resp.raise_for_status()
-            with open(vocal_path, 'wb') as f:
-                f.write(vocal_resp.content)
-            
-            # 下载伴奏
-            accompaniment_resp = requests.get(state.accompaniment_url, timeout=60)
-            accompaniment_resp.raise_for_status()
-            with open(accompaniment_path, 'wb') as f:
-                f.write(accompaniment_resp.content)
-            
-            # 尝试使用pydub进行混音
-            try:
-                from pydub import AudioSegment
+            # 如果也有伴奏，进行混音
+            if state.accompaniment_url:
+                try:
+                    accompaniment_file = download_file(state.accompaniment_url, os.path.join(temp_dir, "accompaniment.mp3"))
+                    
+                    # 使用pydub进行混音
+                    from pydub import AudioSegment
+                    
+                    # 加载音频文件
+                    vocal = AudioSegment.from_file(vocal_file)
+                    accompaniment = AudioSegment.from_file(accompaniment_file)
+                    
+                    # 调整人声音量（适当提高）
+                    vocal = vocal + 3  # 增加3dB
+                    
+                    # 调整伴奏音量（降低作为背景）
+                    accompaniment = accompaniment - 6  # 降低6dB
+                    
+                    # 确保两个音频长度一致
+                    if len(vocal) > len(accompaniment):
+                        accompaniment = accompaniment + AudioSegment.silent(duration=len(vocal) - len(accompaniment))
+                    else:
+                        accompaniment = accompaniment[:len(vocal)]
+                    
+                    # 混合音频
+                    mixed = vocal.overlay(accompaniment)
+                    
+                    # 导出混音结果
+                    output_path = os.path.join(temp_dir, output_filename)
+                    mixed.export(output_path, format="mp3")
+                    
+                    # 上传到对象存储
+                    storage = StorageTool()
+                    storage.upload_file(output_path, output_filename)
+                    output_url = storage.generate_url(output_filename)
+                    
+                    output_file = File(url=output_url, file_type="audio")
+                    has_accompaniment = True
+                    
+                except Exception:
+                    # 混音失败，直接使用人声
+                    storage = StorageTool()
+                    storage.upload_file(vocal_file, output_filename)
+                    output_url = storage.generate_url(output_filename)
+                    output_file = File(url=output_url, file_type="audio")
+                    has_accompaniment = False
+            else:
+                # 没有伴奏，直接使用人声
+                storage = StorageTool()
+                storage.upload_file(vocal_file, output_filename)
+                output_url = storage.generate_url(output_filename)
+                output_file = File(url=output_url, file_type="audio")
+                has_accompaniment = False
                 
-                # 加载音频
-                vocal = AudioSegment.from_mp3(vocal_path)
-                accompaniment = AudioSegment.from_mp3(accompaniment_path)
-                
-                # 调整音量使其匹配
-                vocal = vocal + 3  # 稍微提升人声
-                accompaniment = accompaniment - 5  # 稍微降低伴奏
-                
-                # 混合音频（取两者的平均值实现混音效果）
-                # 或者使用overlay方法
-                if len(vocal) < len(accompaniment):
-                    # 人声短，延长到与伴奏相同
-                    vocal = vocal + AudioSegment.silent(duration=len(accompaniment) - len(vocal))
-                elif len(accompaniment) < len(vocal):
-                    # 伴奏短，延长到与人声相同
-                    accompaniment = accompaniment + AudioSegment.silent(duration=len(vocal) - len(accompaniment))
-                
-                # 混合
-                mixed = vocal.overlay(accompaniment)
-                
-                # 导出
-                mixed.export(output_path, format="mp3")
-                
-                message = f"人声和伴奏已混合完成。"
-                
-            except ImportError:
-                # 如果没有pydub，使用简化方法：直接使用人声
-                logger.warning("pydub not available, using vocal only")
-                with open(output_path, 'wb') as f:
-                    f.write(vocal_resp.content)
-                message = "音频混合库未安装，已使用人声文件。"
-            
-            # 清理临时文件
-            try:
-                if os.path.exists(vocal_path):
-                    os.remove(vocal_path)
-                if os.path.exists(accompaniment_path):
-                    os.remove(accompaniment_path)
-            except Exception:
-                pass
-                
-        else:
-            # 无伴奏：直接使用人声文件
-            vocal_resp = requests.get(state.vocal_url, timeout=60)
-            vocal_resp.raise_for_status()
-            with open(output_path, 'wb') as f:
-                f.write(vocal_resp.content)
-            message = "已生成纯人声音频（无伴奏）。"
-        
-        logger.info(f"Generated output audio: {output_path}")
-        
-    except Exception as e:
-        logger.error(f"Failed to mix audio: {e}")
-        # 创建一个占位文件
-        with open(output_path, 'wb') as f:
-            f.write(b'')
-        message = f"音频处理失败: {str(e)}"
+        except Exception as e:
+            # 下载失败，使用原URL
+            storage = StorageTool()
+            storage.upload_file(state.vocal_url, output_filename)
+            output_url = storage.generate_url(output_filename)
+            output_file = File(url=output_url, file_type="audio")
+            has_accompaniment = False
     
-    # 上传到对象存储
-    try:
-        storage_url = storage_tool.upload_and_get_url(
-            output_path,
-            output_filename,
-            "audio/mpeg"
-        )
-        logger.info(f"Uploaded to storage: {storage_url}")
-        output_file = File(url=storage_url, file_type="audio")
-    except Exception as e:
-        logger.error(f"Failed to upload to storage: {e}")
-        output_file = File(url=output_path, file_type="audio")
-    
-    # 生成转换信息摘要
-    accompaniment_status = "有伴奏" if state.has_accompaniment else "纯人声"
-    conversion_info = (
-        f"歌曲：《{state.song_name}》\n"
-        f"目标歌手：{state.target_singer}\n"
-        f"使用音色：{state.selected_voice}\n"
-        f"输出类型：{accompaniment_status}\n"
-        f"输出格式：MP3"
-    )
+    # 如果没有人声但有伴奏，使用伴奏（标记为伴奏音乐）
+    elif state.accompaniment_url:
+        try:
+            storage = StorageTool()
+            temp_dir = tempfile.gettempdir()
+            accompaniment_file = download_file(state.accompaniment_url, os.path.join(temp_dir, "accompaniment.mp3"))
+            storage.upload_file(accompaniment_file, output_filename)
+            output_url = storage.generate_url(output_filename)
+            output_file = File(url=output_url, file_type="audio")
+            has_accompaniment = True
+        except Exception:
+            raise Exception("无法处理音频文件")
+    else:
+        raise Exception("没有可用的音频文件进行混音")
     
     return AudioMixOutput(
         output_audio=output_file,
-        conversion_info=conversion_info,
-        has_accompaniment=state.has_accompaniment
+        has_accompaniment=has_accompaniment
     )

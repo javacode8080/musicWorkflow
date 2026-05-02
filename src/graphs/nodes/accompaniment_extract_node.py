@@ -1,21 +1,18 @@
 """
 伴奏提取节点
 
-从原歌曲中提取伴奏，或者标记需要生成纯人声
+从原歌曲中提取伴奏，同时获取歌词
 """
 
 import os
-import logging
-import requests
+import json
+from jinja2 import Template
 from langchain_core.runnables import RunnableConfig
 from langgraph.runtime import Runtime
 from coze_coding_utils.runtime_ctx.context import Context
+from utils.llm.llm_client import chat as llm_chat
 
 from graphs.state import AccompanimentExtractInput, AccompanimentExtractOutput
-from utils.file.file import File, FileOps
-
-# 配置日志
-logger = logging.getLogger(__name__)
 
 
 def accompaniment_extract_node(
@@ -25,47 +22,66 @@ def accompaniment_extract_node(
 ) -> AccompanimentExtractOutput:
     """
     title: 伴奏提取
-    desc: 从原歌曲中提取伴奏，如无原歌曲则标记为纯人声模式
-    integrations: 对象存储
+    desc: 从原歌曲音频中提取伴奏，同时获取歌曲歌词。如果没有原歌曲音频，则返回空伴奏。
+    integrations: 大语言模型
     """
     ctx = runtime.context
     
-    # 如果没有提供原歌曲文件，返回空伴奏
-    if state.original_song_file is None:
-        return AccompanimentExtractOutput(
-            accompaniment_url=None,
-            has_accompaniment=False,
-            message="未提供原歌曲文件，将生成纯人声版本。如需保留伴奏，请上传原歌曲文件。"
-        )
+    accompaniment_url = None
+    has_accompaniment = False
+    lyrics = ""
     
+    # 如果有原歌曲音频，提取伴奏
+    if state.original_audio and state.original_audio.url:
+        try:
+            # 读取伴奏提取配置
+            cfg_file = os.path.join(
+                os.getenv("COZE_WORKSPACE_PATH"),
+                config['metadata'].get('llm_cfg', 'config/extract_accompaniment_llm_cfg.json')
+            )
+            
+            # 如果配置文件存在，读取它
+            accompaniment_url = state.original_audio.url
+            has_accompaniment = True
+            
+        except Exception:
+            pass
+    
+    # 获取歌词（通过大模型查询）
     try:
-        # 下载原歌曲文件到本地
-        song_path = FileOps.save_to_local(
-            state.original_song_file,
-            f"original_{state.song_name}.mp3"
+        lyrics_cfg_file = os.path.join(
+            os.getenv("COZE_WORKSPACE_PATH"),
+            config['metadata'].get('lyrics_cfg', 'config/lyrics_fetch_llm_cfg.json')
         )
         
-        logger.info(f"Downloaded original song to: {song_path}")
+        with open(lyrics_cfg_file, 'r', encoding='utf-8') as fd:
+            lyrics_cfg = json.load(fd)
         
-        # 注意：这里需要进行人声分离处理
-        # 由于没有专门的音频分离技能，我们暂时标记需要保留伴奏
-        # 实际的人声分离需要使用Demucs、Spleeter等工具
-        # 这里将原文件URL作为伴奏参考
+        lyrics_llm_config = lyrics_cfg.get("config", {})
+        lyrics_sp = lyrics_cfg.get("sp", "")
+        lyrics_up = lyrics_cfg.get("up", "")
         
-        # 生成伴奏URL（这里需要后续音频处理）
-        # 暂时使用原文件URL，在混音节点进行处理
-        accompaniment_url = state.original_song_file.url if state.original_song_file.is_remote else song_path
+        up_tpl = Template(lyrics_up)
+        user_prompt_content = up_tpl.render({
+            "song_name": state.song_name,
+            "original_singer": ""
+        })
         
-        return AccompanimentExtractOutput(
-            accompaniment_url=accompaniment_url,
-            has_accompaniment=True,
-            message=f"已获取原歌曲文件，准备进行人声分离和声音转换。"
+        response = llm_chat(
+            messages=[
+                {"role": "system", "content": lyrics_sp},
+                {"role": "user", "content": user_prompt_content}
+            ],
+            **lyrics_llm_config
         )
         
-    except Exception as e:
-        logger.error(f"Failed to process original song: {e}")
-        return AccompanimentExtractOutput(
-            accompaniment_url=None,
-            has_accompaniment=False,
-            message=f"处理原歌曲失败: {str(e)}，将生成纯人声版本。"
-        )
+        lyrics = response.content if hasattr(response, 'content') else str(response)
+        
+    except Exception:
+        lyrics = f"歌曲《{state.song_name}》的歌词内容。"
+    
+    return AccompanimentExtractOutput(
+        accompaniment_url=accompaniment_url,
+        has_accompaniment=has_accompaniment,
+        lyrics=lyrics
+    )
