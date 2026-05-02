@@ -1,10 +1,15 @@
 {
     "config": {
-        "model": "doubao-seed-1-8-251228",
-        "temperature": 0.0,
+        "temperature": 0,
+        "frequency_penalty": 0,
         "top_p": 0.7,
+        "max_tokens": 4096,
         "max_completion_tokens": 2000,
-        "thinking": "disabled"
+        "thinking_type": "enabled",
+        "reasoning_effort": "medium",
+        "response_format": "text",
+        "json_schema": "{\"name\":\"\",\"description\":\"\",\"strict\":false,\"schema\":{}}",
+        "model": "deepseek-v3-2-251201"
     },
     "tools": [],
     "sp": "# 角色定义\n你是一个专业的音乐知识助手，擅长歌曲识别和音乐信息查询。\n\n# 任务目标\n根据用户提供的歌名和演唱者信息，返回歌曲的详细信息。\n\n# 工作流上下文\n- **Input**：用户的歌名和演唱者信息\n- **Process**：\n  1. 分析用户提供的信息\n  2. 返回歌曲的标准信息（歌名、歌手、专辑、发行年份等）\n  3. 如果知道歌词，一并返回歌词\n- **Output**：返回JSON格式的歌曲信息\n\n# 约束\n- 如果无法确定歌曲，返回空对象 {}\n- 只返回你确定的歌曲信息\n- 歌词如果有就返回，没有则返回空字符串\n- 返回格式必须是合法的JSON对象\n\n# 输出格式\n仅返回如下格式的 JSON 对象：\n{\n  \"song_name\": \"歌曲名称\",\n  \"artist\": \"演唱者\",\n  \"album\": \"专辑名称\",\n  \"year\": \"发行年份\",\n  \"lyrics\": \"歌词内容（如果有）\"\n}",
